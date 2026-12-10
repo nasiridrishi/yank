@@ -88,6 +88,32 @@ class TransferInfo:
         return self.source_paths.get(file_index)
 
 
+def _map_source_paths(metadata: TransferMetadata, file_paths: List[Path]) -> Dict[int, Path]:
+    """Map each announced file's file_index to the local file the peer will pull.
+
+    Matched by relative_path rather than by position: a selected folder expands
+    into many entries, so a plain file listed after it no longer sits at its
+    position in file_paths. Two copied files can share a name, so each local
+    file is handed out once, in the order the metadata lists them.
+    """
+    roots = [Path(p) for p in file_paths]
+    source_paths: Dict[int, Path] = {}
+    used = set()
+    for file_info in metadata.files:
+        rel_parts = [part for part in file_info.relative_path.replace('\\', '/').split('/') if part]
+        if not rel_parts:
+            continue
+        for root in roots:
+            if rel_parts[0] != root.name:
+                continue
+            candidate = root.parent.joinpath(*rel_parts)
+            if candidate not in used and candidate.is_file():
+                used.add(candidate)
+                source_paths[file_info.file_index] = candidate
+                break
+    return source_paths
+
+
 class FileRegistry:
     """
     Registry for tracking file transfers.
@@ -164,27 +190,13 @@ class FileRegistry:
         Args:
             transfer_id: Unique transfer identifier
             metadata: Transfer metadata
-            file_paths: Source file paths (order must match metadata.files)
+            file_paths: The files and folders the user copied
 
         Returns:
             TransferInfo for the registered transfer
         """
         with self._lock:
-            # Build file_index -> path mapping
-            source_paths = {}
-            for i, path in enumerate(file_paths):
-                path = Path(path)
-                if path.is_dir():
-                    # For directories, map each file inside
-                    for j, file_info in enumerate(metadata.files):
-                        if file_info.file_index >= i:
-                            # Find matching file in directory
-                            rel_path = file_info.relative_path
-                            full_path = path.parent / rel_path
-                            if full_path.exists():
-                                source_paths[file_info.file_index] = full_path
-                else:
-                    source_paths[i] = path
+            source_paths = _map_source_paths(metadata, file_paths)
 
             info = TransferInfo(
                 transfer_id=transfer_id,

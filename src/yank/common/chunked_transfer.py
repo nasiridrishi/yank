@@ -424,7 +424,7 @@ def create_file_metadata(
                         size=file_size,
                         checksum=checksum,
                         is_directory=False,
-                        relative_path=str(rel_path),
+                        relative_path=rel_path.as_posix(),
                         file_index=file_index
                     ))
                     total_size += file_size
