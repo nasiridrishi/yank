@@ -196,6 +196,16 @@ class TestConfigManager:
         result = manager.set("unknown_key", "value")
         assert result is False
 
+    @pytest.mark.parametrize("key", ["max_file_size", "max_total_size"])
+    def test_set_read_only_property_is_an_unknown_key(self, key):
+        """`yank config --set max_file_size 500` crashed with AttributeError
+        because the byte-size properties passed the hasattr() check."""
+        manager = ConfigManager()
+        manager._config = SyncConfig()
+
+        assert manager.set(key, 500) is False
+        assert manager._config.max_file_size_mb == 100
+
     def test_reset(self, temp_dir):
         config_path = temp_dir / "config.json"
 

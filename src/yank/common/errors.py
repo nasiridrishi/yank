@@ -97,19 +97,19 @@ ERROR_MESSAGES = {
     ErrorCode.AUTH_FAILED: YankError(
         code="auth_failed",
         message="Authentication with peer failed",
-        suggestion="Try re-pairing the devices using './run.sh pair' and './run.sh join'"
+        suggestion="Try re-pairing the devices using 'yank pair' and 'yank join'"
     ),
 
     ErrorCode.NOT_PAIRED: YankError(
         code="not_paired",
         message="Not paired with a peer device",
-        suggestion="Pair with another device first: run './run.sh pair' on one device, then './run.sh join <IP> <PIN>' on the other"
+        suggestion="Pair with another device first: run 'yank pair' on one device, then 'yank join <IP> <PIN>' on the other"
     ),
 
     ErrorCode.PAIRING_EXPIRED: YankError(
         code="pairing_expired",
         message="Pairing information has expired or is invalid",
-        suggestion="Re-pair the devices using './run.sh unpair' followed by './run.sh pair'"
+        suggestion="Re-pair the devices using 'yank unpair' followed by 'yank pair'"
     ),
 
     ErrorCode.CHECKSUM_MISMATCH: YankError(
@@ -139,7 +139,7 @@ ERROR_MESSAGES = {
     ErrorCode.FILE_TOO_LARGE: YankError(
         code="file_too_large",
         message="File exceeds the maximum allowed size",
-        suggestion="Adjust the max file size in config: './run.sh config --set max_file_size <MB>'"
+        suggestion="Adjust the max file size in config: 'yank config --set max_file_size_mb <MB>'"
     ),
 
     ErrorCode.DISK_FULL: YankError(
@@ -157,13 +157,13 @@ ERROR_MESSAGES = {
     ErrorCode.PORT_IN_USE: YankError(
         code="port_in_use",
         message="Port 9876 is already in use",
-        suggestion="Another instance of Yank may be running. Use './run.sh status' to check"
+        suggestion="Another instance of Yank may be running. Use 'yank status' to check"
     ),
 
     ErrorCode.INVALID_CONFIG: YankError(
         code="invalid_config",
         message="Configuration file contains invalid values",
-        suggestion="Run './run.sh config --reset' to restore default settings"
+        suggestion="Run 'yank config --reset' to restore default settings"
     ),
 
     ErrorCode.MISSING_DEPENDENCY: YankError(
