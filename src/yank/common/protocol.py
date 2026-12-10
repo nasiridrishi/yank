@@ -14,6 +14,7 @@ Message Format (encrypted):
 └──────────────┴──────────────┴──────────────────────────────────┘
 """
 import json
+import re
 import struct
 import hashlib
 import logging
@@ -704,13 +705,13 @@ def pack_files(file_paths: List[Path], base_path: Optional[Path] = None) -> tupl
                     rel_path = subpath.relative_to(filepath.parent)
                     file_size = subpath.stat().st_size
                     checksum = calculate_checksum(subpath)
-                    
+
                     files_info.append(FileInfo(
                         name=subpath.name,
                         size=file_size,
                         checksum=checksum,
                         is_directory=False,
-                        relative_path=str(rel_path)
+                        relative_path=rel_path.as_posix()
                     ))
                     
                     with open(subpath, 'rb') as f:
@@ -723,7 +724,7 @@ def pack_files(file_paths: List[Path], base_path: Optional[Path] = None) -> tupl
             
             rel_path = filepath.name
             if base_path:
-                rel_path = str(filepath.relative_to(base_path))
+                rel_path = filepath.relative_to(base_path).as_posix()
             
             files_info.append(FileInfo(
                 name=filepath.name,
@@ -747,6 +748,48 @@ def pack_files(file_paths: List[Path], base_path: Optional[Path] = None) -> tupl
     return (metadata, data_stream.getvalue())
 
 
+def received_file_path(dest_dir: Path, file_info: FileInfo) -> Path:
+    """Where a file received from the peer is written, always inside dest_dir.
+
+    relative_path is peer-supplied. Senders use '/' on the wire, but older
+    Windows senders wrote '\\', so both separate components. Components that
+    could escape dest_dir ('..', drive letters, empty parts) are dropped.
+    """
+    raw = file_info.relative_path or file_info.name
+    parts = [p for p in re.split(r'[\\/]+', raw)
+             if p not in ('', '.', '..') and ':' not in p]
+    if not parts:
+        fallback = re.split(r'[\\/]+', file_info.name)[-1]
+        parts = [fallback if fallback not in ('', '.', '..') and ':' not in fallback else 'file']
+
+    dest_dir = Path(dest_dir)
+    dest_path = dest_dir.joinpath(*parts)
+    resolved_root = dest_dir.resolve()
+    if resolved_root not in dest_path.resolve().parents:
+        raise ValueError(f"Refusing to write outside {dest_dir}: {raw!r}")
+    return dest_path
+
+
+def top_level_entries(dest_dir: Path, paths: List[Path]) -> List[Path]:
+    """The items to put on the clipboard for files received into dest_dir.
+
+    A copied folder arrives as many files under dest_dir/<folder>; pasting
+    should give back the folder, not every file inside it.
+    """
+    dest_dir = Path(dest_dir)
+    entries: List[Path] = []
+    for path in paths:
+        try:
+            first = Path(path).relative_to(dest_dir).parts[0]
+        except (ValueError, IndexError):
+            entry = Path(path)
+        else:
+            entry = dest_dir / first
+        if entry not in entries:
+            entries.append(entry)
+    return entries
+
+
 def unpack_files(metadata: TransferMetadata, data: bytes, dest_dir: Path) -> List[Path]:
     """
     Unpack files from binary blob to destination directory
@@ -760,13 +803,9 @@ def unpack_files(metadata: TransferMetadata, data: bytes, dest_dir: Path) -> Lis
     offset = 0
     
     for file_info in metadata.files:
-        # Determine destination path
-        if file_info.relative_path and '/' in file_info.relative_path:
-            dest_path = dest_dir / file_info.relative_path
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-        else:
-            dest_path = dest_dir / file_info.name
-        
+        dest_path = received_file_path(dest_dir, file_info)
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+
         # Handle name collisions
         if dest_path.exists():
             stem = dest_path.stem

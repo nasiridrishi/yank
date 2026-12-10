@@ -31,7 +31,9 @@ from yank.common.protocol import (
     TransferMetadata,
     ChunkInfo,
     pack_files,
-    unpack_files
+    unpack_files,
+    received_file_path,
+    top_level_entries,
 )
 from yank.common.discovery import start_discovery, stop_discovery, get_discovery
 from yank.common.pairing import get_pairing_manager, is_paired, get_encryption_key
@@ -331,7 +333,7 @@ class SyncAgent:
             # Callback to inject into clipboard (local-only, never re-ACKed)
             if extracted_paths is not None and self.on_files_received:
                 try:
-                    self.on_files_received(extracted_paths)
+                    self.on_files_received(top_level_entries(dest_dir, extracted_paths))
                 except Exception as e:
                     logger.error(f"Error in on_files_received callback: {e}", exc_info=True)
 
@@ -903,11 +905,7 @@ class SyncAgent:
 
                 logger.info(f"Requesting file: {file_info.name} ({format_bytes(file_info.size)})")
 
-                # Determine destination path
-                if file_info.relative_path and '/' in file_info.relative_path:
-                    file_dest = dest_dir / file_info.relative_path
-                else:
-                    file_dest = dest_dir / file_info.name
+                file_dest = received_file_path(dest_dir, file_info)
 
                 # Create writer for this file
                 writer = ChunkedFileWriter(file_dest, file_info.size, file_info.checksum)
@@ -1044,7 +1042,7 @@ class SyncAgent:
             self._transfer_manager.complete_transfer(transfer_id)
             logger.info(f"Transfer complete: {len(downloaded_files)} files")
 
-            return downloaded_files
+            return top_level_entries(dest_dir, downloaded_files)
 
         except Exception as e:
             error_msg = str(e)
@@ -1378,10 +1376,7 @@ class SyncAgent:
 
                     # Create writer
                     dest_dir = transfer_info.dest_dir or config.TEMP_DIR
-                    if file_info.relative_path and '/' in file_info.relative_path:
-                        file_dest = dest_dir / file_info.relative_path
-                    else:
-                        file_dest = dest_dir / file_info.name
+                    file_dest = received_file_path(dest_dir, file_info)
 
                     writers[file_index] = ChunkedFileWriter(
                         file_dest,
