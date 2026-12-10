@@ -69,3 +69,17 @@ def test_advertisement_carries_our_device_id():
 
     info = zc.return_value.register_service.call_args[0][0]
     assert info.properties[b"device_id"] == b"dddddddddddddddd"
+
+
+@pytest.mark.parametrize("hostname", ["h" * 80 + ".local", "\u00e9" * 60, "short.local"])
+def test_any_hostname_can_be_advertised(hostname):
+    """zeroconf refuses instance names over 63 bytes, which kept discovery from starting."""
+    discovery = PeerDiscovery()
+    with patch("yank.common.discovery.Zeroconf") as zc, \
+         patch("yank.common.discovery.ServiceBrowser"), \
+         patch("yank.common.discovery.socket.gethostname", return_value=hostname), \
+         patch.object(discovery, "_get_local_ip", return_value="10.0.0.1"):
+        discovery.start()
+
+    name = zc.return_value.register_service.call_args[0][0].name
+    assert len(name[:-len("." + SERVICE)].encode()) <= 63
