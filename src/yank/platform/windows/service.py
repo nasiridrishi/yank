@@ -6,6 +6,7 @@ process for the running service. Replaces the old pywin32 Windows Service
 approach which ran in Session 0 and could not access the user's clipboard.
 """
 import codecs
+import getpass
 import logging
 import os
 import re
@@ -13,8 +14,14 @@ import subprocess
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
+from xml.sax.saxutils import escape as xml_escape
 
-from yank.common.service_manager import ServiceInfo, ServiceManager, ServiceStatus
+from yank.common.service_manager import (
+    ServiceInfo,
+    ServiceManager,
+    ServiceStatus,
+    detached_child_env,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -82,32 +89,90 @@ class WindowsServiceManager(ServiceManager):
     # ── install / uninstall ──────────────────────────────────────────
 
     def install(self) -> Tuple[bool, str]:
+        """Register the logon task from an XML definition.
+
+        `schtasks /Create /SC ONLOGON` builds a trigger for *any* user, which
+        Windows only lets an elevated administrator create, so it fails with
+        "Access is denied" from the ordinary terminal `yank pair`/`join` run in.
+        A trigger and principal scoped to the current user need no elevation.
+        The XML also overrides two schtasks defaults that would quietly stop
+        the agent: start only on AC power, and kill the task after 72 hours.
+        """
         try:
             self._log_dir.mkdir(parents=True, exist_ok=True)
 
-            args = self.get_service_args()
-            # Build the /TR argument — quote the executable, append rest
-            exe = args[0]
-            rest = " ".join(args[1:])
-            tr = f'"{exe}" {rest}' if rest else f'"{exe}"'
+            command, arguments = self._expected_exec()
+            xml = self._build_task_xml(command, arguments, self._current_user())
 
-            result = subprocess.run(
-                [
-                    "schtasks", "/Create",
-                    "/TN", self.TASK_NAME,
-                    "/TR", tr,
-                    "/SC", "ONLOGON",
-                    "/RL", "LIMITED",
-                    "/F",
-                ],
-                capture_output=True, text=True, timeout=10,
-            )
+            # schtasks reads the definition from a file; UTF-16 with a BOM is
+            # the encoding its own /XML output uses and the one it parses most
+            # reliably.
+            xml_path = self._log_dir / "task.xml"
+            xml_path.write_text(xml, encoding="utf-16")
+            try:
+                result = subprocess.run(
+                    [
+                        "schtasks", "/Create",
+                        "/TN", self.TASK_NAME,
+                        "/XML", str(xml_path),
+                        "/F",
+                    ],
+                    capture_output=True, text=True, timeout=10,
+                )
+            finally:
+                xml_path.unlink(missing_ok=True)
+
             if result.returncode != 0:
                 return False, f"schtasks create failed: {result.stderr.strip()}"
 
             return True, "Scheduled task created"
         except Exception as e:
             return False, str(e)
+
+    @staticmethod
+    def _current_user() -> str:
+        """DOMAIN\\user for the account running yank, as Task Scheduler names it."""
+        user = os.environ.get("USERNAME") or getpass.getuser()
+        domain = os.environ.get("USERDOMAIN")
+        return f"{domain}\\{user}" if domain else user
+
+    @staticmethod
+    def _build_task_xml(command: str, arguments: str, user: str) -> str:
+        arguments_element = (
+            f"\n      <Arguments>{xml_escape(arguments)}</Arguments>" if arguments else ""
+        )
+        return f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Yank LAN clipboard sync</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>{xml_escape(user)}</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{xml_escape(user)}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{xml_escape(command)}</Command>{arguments_element}
+    </Exec>
+  </Actions>
+</Task>
+"""
 
     def uninstall(self) -> Tuple[bool, str]:
         try:
@@ -132,16 +197,17 @@ class WindowsServiceManager(ServiceManager):
                 ok, msg = self.stop()
                 if not ok:
                     return False, f"Could not stop the running agent to reinstall: {msg}"
-                ok, msg = self.install()
-                if not ok:
-                    return False, msg
+                self._reinstall()
             else:
                 return True, f"Already running (PID {info.pid})"
 
-        if not self._is_task_installed():
+        elif not self._is_task_installed():
             ok, msg = self.install()
             if not ok:
                 return False, msg
+
+        elif self._needs_reinstall():
+            self._reinstall()
 
         try:
             self._log_dir.mkdir(parents=True, exist_ok=True)
@@ -155,7 +221,7 @@ class WindowsServiceManager(ServiceManager):
             # PYTHONIOENCODING below. A PyInstaller-frozen child may run with an
             # isolated config that ignores PYTHON* vars; there the runtime hook
             # (hooks/hook-yank-console.py) is the remaining line of defence.
-            env = dict(os.environ)
+            env = detached_child_env()
             env.setdefault("PYTHONIOENCODING", "utf-8:replace")
 
             # CREATE_NEW_PROCESS_GROUP makes the child's PID double as its
@@ -179,6 +245,20 @@ class WindowsServiceManager(ServiceManager):
             return True, "Started"
         except Exception as e:
             return False, str(e)
+
+    def _reinstall(self) -> None:
+        """Point an existing logon task at this binary, without blocking start().
+
+        A task created from an elevated terminal cannot be overwritten from an
+        ordinary one. Syncing now matters more than the logon entry, so that
+        failure is reported rather than leaving the user with no agent.
+        """
+        ok, msg = self.install()
+        if not ok:
+            logger.warning(
+                "Could not update the logon task (%s). Run 'yank start' once from an "
+                "administrator terminal to fix starting at login.", msg
+            )
 
     def stop(self) -> Tuple[bool, str]:
         """Stop the agent, preferring a clean shutdown over a hard kill.

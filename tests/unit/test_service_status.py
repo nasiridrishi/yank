@@ -6,6 +6,7 @@ Covers:
 - Linux: Package-provided systemd unit detection
 - Self-healing: auto-install when paired but service missing
 """
+import plistlib
 import subprocess
 import sys
 from pathlib import Path
@@ -169,7 +170,12 @@ class _MacOSServiceTestBase:
         return MagicMock(returncode=returncode, stdout=stdout, stderr=stderr)
 
     def _install_own_plist(self):
-        self.mgr._plist_path.write_bytes(b"<plist/>")
+        ok, msg = self.mgr.install()
+        assert ok, msg
+
+    def _install_stale_own_plist(self):
+        with open(self.mgr._plist_path, "wb") as f:
+            plistlib.dump({"ProgramArguments": ["/old/yank", "start", "--foreground"]}, f)
 
     def _install_homebrew_plist(self):
         self.mgr._homebrew_plist_path.write_bytes(b"<plist/>")
@@ -186,11 +192,12 @@ class TestMacOSStop(_MacOSServiceTestBase):
             mock_lctl.side_effect = [
                 self._completed(stdout="pid = 777\n"),  # print homebrew.mxcl.yank
                 self._completed(),                      # bootout
+                self._completed(returncode=113),        # print: unloaded
             ]
             ok, msg = self.mgr.stop()
 
         assert ok is True
-        bootout_args = mock_lctl.call_args_list[-1][0]
+        bootout_args = mock_lctl.call_args_list[1][0]
         assert bootout_args[0] == "bootout"
         assert bootout_args[1].endswith("/homebrew.mxcl.yank")
         assert "brew services stop yank" in msg
@@ -203,11 +210,12 @@ class TestMacOSStop(_MacOSServiceTestBase):
             mock_lctl.side_effect = [
                 self._completed(stdout="pid = 12\n"),  # print com.yank.agent
                 self._completed(),                     # bootout
+                self._completed(returncode=113),       # print: unloaded
             ]
             ok, msg = self.mgr.stop()
 
         assert (ok, msg) == (True, "Stopped")
-        bootout_args = mock_lctl.call_args_list[-1][0]
+        bootout_args = mock_lctl.call_args_list[1][0]
         assert bootout_args[1].endswith("/com.yank.agent")
 
     def test_reports_failure_when_bootout_fails(self):
@@ -272,6 +280,40 @@ class TestMacOSStop(_MacOSServiceTestBase):
 
         assert (ok, msg) == (True, "Not running")
         assert all(call[0][0] == "print" for call in mock_lctl.call_args_list)
+
+    def test_waits_for_launchd_to_drop_the_job(self):
+        """bootout returns before the job is gone; stop() must not return until it is."""
+        self._install_own_plist()
+
+        with patch.object(self.mgr, "_launchctl") as mock_lctl, \
+             patch("yank.platform.macos.service.time.sleep") as mock_sleep:
+            mock_lctl.side_effect = [
+                self._completed(stdout="pid = 12\n"),  # print: running
+                self._completed(),                     # bootout
+                self._completed(stdout="pid = 12\n"),  # print: still tearing down
+                self._completed(stdout="state = not running\n"),  # print: loaded, no pid
+                self._completed(returncode=113),       # print: gone
+            ]
+            ok, msg = self.mgr.stop()
+
+        assert (ok, msg) == (True, "Stopped")
+        assert mock_sleep.call_count == 2
+
+    def test_reports_failure_when_job_never_unloads(self):
+        self._install_own_plist()
+
+        clock = iter(range(0, 1000, 5))
+        with patch.object(self.mgr, "_launchctl") as mock_lctl, \
+             patch("yank.platform.macos.service.time.sleep"), \
+             patch("yank.platform.macos.service.time.monotonic", side_effect=lambda: next(clock)):
+            mock_lctl.side_effect = (
+                [self._completed(stdout="pid = 12\n"), self._completed()]
+                + [self._completed(stdout="pid = 12\n")] * 10
+            )
+            ok, msg = self.mgr.stop()
+
+        assert ok is False
+        assert "still loaded" in msg
 
     def test_nothing_installed_is_not_running(self):
         with patch.object(self.mgr, "_launchctl") as mock_lctl:
@@ -428,6 +470,40 @@ class TestMacOSStart(_MacOSServiceTestBase):
         assert ok is False
         assert "Bad request" in msg
 
+    def test_stopped_with_stale_plist_is_repointed(self):
+        """A stopped agent whose plist names an old binary must not be started as-is."""
+        self._install_stale_own_plist()
+
+        with patch.object(self.mgr, "_launchctl") as mock_lctl:
+            mock_lctl.side_effect = [
+                self._completed(returncode=113),  # print: not loaded
+                self._completed(returncode=3),    # bootout: not loaded
+                self._completed(),                # bootstrap
+            ]
+            ok, msg = self.mgr.start()
+
+        assert (ok, msg) == (True, "Started")
+        with open(self.mgr._plist_path, "rb") as f:
+            assert plistlib.load(f)["ProgramArguments"] == self.mgr.get_service_args()
+        verbs = [call[0][0] for call in mock_lctl.call_args_list]
+        assert verbs == ["print", "bootout", "bootstrap"]
+
+    def test_stopped_with_current_plist_is_not_reinstalled(self):
+        self._install_own_plist()
+
+        with patch.object(self.mgr, "_launchctl") as mock_lctl, \
+             patch.object(self.mgr, "install") as mock_install:
+            mock_lctl.side_effect = [
+                self._completed(returncode=113),  # print: not loaded
+                self._completed(),                # bootstrap
+            ]
+            ok, msg = self.mgr.start()
+
+        assert (ok, msg) == (True, "Started")
+        mock_install.assert_not_called()
+        verbs = [call[0][0] for call in mock_lctl.call_args_list]
+        assert verbs == ["print", "bootstrap"]
+
 
 @requires_macos
 class TestMacOSLaunchctlWrapper(_MacOSServiceTestBase):
@@ -549,6 +625,42 @@ class TestLinuxPackageUnitDetection:
 
 
 # ── Self-healing: cmd_status auto-installs ───────────────────────────────
+
+
+class TestCmdStartDelegation:
+    """cmd_start() must let the service manager repoint a stale running agent."""
+
+    def _run(self, mock_svc):
+        mock_pairing = MagicMock()
+        mock_pairing.is_paired.return_value = True
+        args = MagicMock(foreground=False, no_security=False)
+        with patch("yank.main.get_pairing_manager", return_value=mock_pairing), \
+             patch("yank.main.get_service_manager", return_value=mock_svc), \
+             patch("builtins.print") as mock_print:
+            from yank.main import cmd_start
+            cmd_start(args)
+        return " ".join(str(c) for c in mock_print.call_args_list)
+
+    def test_running_current_agent_is_left_alone(self):
+        mock_svc = MagicMock()
+        mock_svc.get_status.return_value = ServiceInfo(status=ServiceStatus.RUNNING, pid=42)
+        mock_svc._needs_reinstall.return_value = False
+
+        printed = self._run(mock_svc)
+
+        mock_svc.start.assert_not_called()
+        assert "already running (PID 42)" in printed
+
+    def test_running_stale_agent_is_handed_to_the_service_manager(self):
+        mock_svc = MagicMock()
+        mock_svc.get_status.return_value = ServiceInfo(status=ServiceStatus.RUNNING, pid=42)
+        mock_svc._needs_reinstall.return_value = True
+        mock_svc.start.return_value = (True, "Started")
+
+        printed = self._run(mock_svc)
+
+        mock_svc.start.assert_called_once()
+        assert "[OK] Started" in printed
 
 
 class TestCmdStatusSelfHealing:

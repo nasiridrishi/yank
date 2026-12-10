@@ -8,6 +8,7 @@ import os
 import plistlib
 import subprocess
 import logging
+import time
 from pathlib import Path
 from typing import Tuple, Optional, List
 
@@ -24,6 +25,9 @@ class MacOSServiceManager(ServiceManager):
 
     # launchctl reports POSIX errno values; ESRCH means "no such service loaded"
     _ESRCH = 3
+
+    # How long stop() waits for launchd to drop a job after bootout
+    _UNLOAD_TIMEOUT = 10.0
 
     def __init__(self):
         self._plist_path = Path.home() / "Library" / "LaunchAgents" / self.PLIST_NAME
@@ -135,6 +139,18 @@ class MacOSServiceManager(ServiceManager):
                 ok, msg = self.install()
                 if not ok:
                     return False, msg
+            elif self._needs_reinstall():
+                # An agent launchd still has loaded keeps its old definition, and
+                # kickstart below would run the old binary, so unload it first.
+                try:
+                    self._launchctl(
+                        "bootout", f"gui/{self._uid}/{self.SERVICE_LABEL}", check=False
+                    )
+                except subprocess.TimeoutExpired:
+                    return False, "launchctl bootout timed out"
+                ok, msg = self.install()
+                if not ok:
+                    return False, msg
             label = self.SERVICE_LABEL
 
         plist_path = self._plist_for(label)
@@ -180,6 +196,11 @@ class MacOSServiceManager(ServiceManager):
 
         if result.returncode != 0:
             return False, f"launchctl bootout {label} failed: {self._stderr(result)}"
+
+        # bootout returns while launchd is still tearing the job down; a start
+        # issued in that window sees it as running and does nothing.
+        if not self._wait_until_unloaded(label):
+            return False, f"{label} was still loaded {self._UNLOAD_TIMEOUT:.0f}s after bootout"
 
         if label == self.HOMEBREW_LABEL:
             return True, (
@@ -249,6 +270,14 @@ class MacOSServiceManager(ServiceManager):
             return ServiceInfo(status=ServiceStatus.RUNNING, pid=pid, enabled=True)
 
         return ServiceInfo(status=ServiceStatus.STOPPED, enabled=True)
+
+    def _wait_until_unloaded(self, label: str) -> bool:
+        deadline = time.monotonic() + self._UNLOAD_TIMEOUT
+        while self._probe(label) is not None:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.2)
+        return True
 
     def _plist_for(self, label: str) -> Path:
         if label == self.HOMEBREW_LABEL:

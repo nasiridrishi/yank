@@ -615,7 +615,9 @@ def cmd_start(args):
     mgr = get_service_manager()
     info = mgr.get_status()
 
-    if info.status == ServiceStatus.RUNNING:
+    # A running agent installed from a different binary is handed to the
+    # service manager, which restarts it from this one.
+    if info.status == ServiceStatus.RUNNING and not mgr._needs_reinstall():
         if info.pid and info.pid > 0:
             print(f"\nYank is already running (PID {info.pid}).")
         else:

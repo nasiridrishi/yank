@@ -16,9 +16,23 @@ import subprocess
 from abc import ABC, abstractmethod
 from enum import Enum
 from dataclasses import dataclass, field
-from typing import Optional, Tuple, List
+from typing import Dict, Optional, Tuple, List
 
 logger = logging.getLogger(__name__)
+
+
+def detached_child_env() -> Dict[str, str]:
+    """Environment for an agent process launched from this one.
+
+    A PyInstaller onefile parent hands its _MEI extraction directory to any
+    copy of itself it starts, through environment variables, and deletes that
+    directory when it exits. `yank start` exits immediately, so the child would
+    lose its DLLs mid-import (_ctypes, pywin32, Pillow failing at random).
+    PYINSTALLER_RESET_ENVIRONMENT makes the child unpack its own copy.
+    """
+    env = dict(os.environ)
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
 
 
 class ServiceStatus(Enum):
@@ -179,6 +193,7 @@ class FallbackServiceManager(ServiceManager):
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     stdin=subprocess.DEVNULL,
+                    env=detached_child_env(),
                 )
             else:
                 # Unix: double fork via subprocess
@@ -188,6 +203,7 @@ class FallbackServiceManager(ServiceManager):
                     stderr=subprocess.DEVNULL,
                     stdin=subprocess.DEVNULL,
                     start_new_session=True,
+                    env=detached_child_env(),
                 )
             return True, "Started (no auto-start on login)"
         except Exception as e:

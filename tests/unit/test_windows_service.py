@@ -415,6 +415,15 @@ class TestStartLogHandle:
         assert env["PYTHONIOENCODING"] == "utf-8:replace"
         assert "PATH" in env or "Path" in env  # inherited, not replaced
 
+    def test_frozen_child_unpacks_its_own_runtime(self, mgr):
+        """A onefile yank.exe parent deletes its _MEI directory on exit; a
+        child that inherited it failed to load _ctypes/pywin32 at random."""
+        with _StartHarness() as h:
+            mgr.start()
+
+        env = h.popen.call_args[1]["env"]
+        assert env["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
+
     def test_log_handle_is_closed_in_the_parent(self, mgr):
         with _StartHarness() as h:
             mgr.start()
@@ -452,6 +461,35 @@ class TestStartReinstallBranch:
         h.install.assert_called_once()
         h.popen.assert_called_once()
 
+    def test_stopped_with_stale_task_is_repointed(self, mgr):
+        """Starting a new yank.exe while the agent is stopped must update the
+        logon task too, or the next logon launches the old binary."""
+        with _StartHarness(status=ServiceStatus.STOPPED, needs_reinstall=True) as h:
+            ok, msg = mgr.start()
+
+        assert (ok, msg) == (True, "Started")
+        h.install.assert_called_once()
+        h.stop.assert_not_called()
+        h.popen.assert_called_once()
+
+    def test_stopped_with_current_task_is_not_reinstalled(self, mgr):
+        with _StartHarness(status=ServiceStatus.STOPPED, needs_reinstall=False) as h:
+            mgr.start()
+
+        h.install.assert_not_called()
+        h.popen.assert_called_once()
+
+    @pytest.mark.parametrize("status", [ServiceStatus.RUNNING, ServiceStatus.STOPPED])
+    def test_agent_still_starts_when_the_old_task_cannot_be_overwritten(self, mgr, status, caplog):
+        """A task created by an administrator rejects an ordinary user's update."""
+        with _StartHarness(status=status, needs_reinstall=True) as h:
+            h.install.return_value = (False, "Access is denied.")
+            ok, msg = mgr.start()
+
+        assert (ok, msg) == (True, "Started")
+        h.popen.assert_called_once()
+        assert "Access is denied." in caplog.text
+
     def test_reinstall_aborts_when_the_old_process_cannot_be_stopped(self, mgr):
         with _StartHarness(status=ServiceStatus.RUNNING, needs_reinstall=True) as h:
             h.stop.return_value = (False, "Could not open process 777")
@@ -460,3 +498,107 @@ class TestStartReinstallBranch:
         assert ok is False
         assert "Could not open process 777" in msg
         h.popen.assert_not_called()
+
+
+# ── install: user-scoped task XML ────────────────────────────────────────
+
+
+NS = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+
+
+class _InstallHarness:
+    """Run install() with schtasks mocked, capturing the XML it was handed."""
+
+    def __init__(self, mgr, tmp_path, returncode=0, stderr=""):
+        self.mgr = mgr
+        self.mgr._log_dir = tmp_path
+        self.returncode = returncode
+        self.stderr = stderr
+        self.argv = None
+        self.xml_text = None
+        self.xml_path = None
+
+    def _fake_run(self, argv, **kwargs):
+        self.argv = argv
+        self.xml_path = Path(argv[argv.index("/XML") + 1])
+        self.xml_text = self.xml_path.read_text(encoding="utf-16")
+        result = MagicMock()
+        result.returncode = self.returncode
+        result.stderr = self.stderr
+        return result
+
+    def run(self):
+        env = {"USERNAME": "alice", "USERDOMAIN": "DESKTOP-ABC"}
+        with patch("yank.platform.windows.service.subprocess.run", side_effect=self._fake_run), \
+                patch.dict("os.environ", env):
+            return self.mgr.install()
+
+    def root(self):
+        import xml.etree.ElementTree as ET
+        return ET.fromstring(self.xml_text.split("?>", 1)[1])
+
+
+class TestInstall:
+    """`schtasks /SC ONLOGON` needs an elevated admin, so install() failed with
+    "Access is denied" from the ordinary terminal yank pair/join runs in."""
+
+    def test_registers_from_xml_not_onlogon_schedule(self, mgr, tmp_path):
+        h = _InstallHarness(mgr, tmp_path)
+        assert h.run() == (True, "Scheduled task created")
+        assert h.argv[:4] == ["schtasks", "/Create", "/TN", "YankClipboardSync"]
+        assert "/XML" in h.argv and "/F" in h.argv
+        assert "/SC" not in h.argv
+
+    def test_trigger_and_principal_are_scoped_to_the_current_user(self, mgr, tmp_path):
+        h = _InstallHarness(mgr, tmp_path)
+        h.run()
+        root = h.root()
+        assert root.find("t:Triggers/t:LogonTrigger/t:UserId", NS).text == "DESKTOP-ABC\\alice"
+        principal = root.find("t:Principals/t:Principal", NS)
+        assert principal.find("t:UserId", NS).text == "DESKTOP-ABC\\alice"
+        assert principal.find("t:LogonType", NS).text == "InteractiveToken"
+        assert principal.find("t:RunLevel", NS).text == "LeastPrivilege"
+
+    def test_task_survives_battery_power_and_long_sessions(self, mgr, tmp_path):
+        h = _InstallHarness(mgr, tmp_path)
+        h.run()
+        settings = h.root().find("t:Settings", NS)
+        assert settings.find("t:DisallowStartIfOnBatteries", NS).text == "false"
+        assert settings.find("t:StopIfGoingOnBatteries", NS).text == "false"
+        assert settings.find("t:ExecutionTimeLimit", NS).text == "PT0S"
+
+    def test_action_runs_the_service_args(self, mgr, tmp_path):
+        h = _InstallHarness(mgr, tmp_path)
+        h.run()
+        exec_el = h.root().find("t:Actions/t:Exec", NS)
+        assert exec_el.find("t:Command", NS).text == EXE
+        assert exec_el.find("t:Arguments", NS).text == "start --foreground"
+
+    def test_installed_task_is_not_seen_as_stale(self, mgr, tmp_path):
+        """start() reinstalls whenever _needs_reinstall() is True, so the task
+        install() writes must read back as current."""
+        h = _InstallHarness(mgr, tmp_path)
+        h.run()
+        with patch("yank.platform.windows.service.subprocess.run",
+                   return_value=completed(h.xml_text.encode("utf-16"))):
+            assert mgr._needs_reinstall() is False
+
+    def test_xml_special_characters_are_escaped(self, mgr, tmp_path):
+        odd = r"C:\Tools & Apps\<yank>\yank.exe"
+        h = _InstallHarness(mgr, tmp_path)
+        with patch.object(WindowsServiceManager, "get_service_args",
+                          return_value=[odd, "start", "--foreground"]):
+            h.run()
+        assert h.root().find("t:Actions/t:Exec/t:Command", NS).text == odd
+
+    def test_definition_file_is_removed_afterwards(self, mgr, tmp_path):
+        h = _InstallHarness(mgr, tmp_path)
+        h.run()
+        assert not h.xml_path.exists()
+
+    def test_schtasks_failure_is_reported(self, mgr, tmp_path):
+        h = _InstallHarness(mgr, tmp_path, returncode=1, stderr="ERROR: Access is denied.\n")
+        ok, msg = h.run()
+        assert ok is False
+        assert msg == "schtasks create failed: ERROR: Access is denied."
+        assert not h.xml_path.exists()
