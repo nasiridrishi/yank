@@ -8,10 +8,11 @@ import socket
 import logging
 import threading
 import time
-from typing import Optional, Callable, Dict, Tuple
+from typing import Optional, Callable, Dict, Set, Tuple
 from zeroconf import ServiceBrowser, ServiceInfo, Zeroconf, ServiceStateChange
 
 from yank import config
+from yank.common.pairing import get_device_id, get_pairing_manager
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,7 @@ class PeerDiscovery:
         self.on_peer_lost = on_peer_lost
         self.discovered_peers: Dict[str, tuple] = {}  # name -> (ip, port)
         self._peer_timestamps: Dict[str, float] = {}  # name -> discovery time (for TTL)
+        self._ignored_peers: Set[str] = set()
         self._running = False
         self._lock = threading.Lock()
         self._peer_found_event = threading.Event()  # For blocking get_first_peer
@@ -83,6 +85,13 @@ class PeerDiscovery:
         if ip == local_ip:
             return
 
+        if not self._is_paired_peer(info):
+            with self._lock:
+                if name not in self._ignored_peers:
+                    self._ignored_peers.add(name)
+                    logger.info(f"Ignoring {name} at {ip}:{port}: not the paired device")
+            return
+
         with self._lock:
             is_new = name not in self.discovered_peers
             self.discovered_peers[name] = (ip, port)
@@ -95,6 +104,24 @@ class PeerDiscovery:
                 if self.on_peer_found:
                     self.on_peer_found(ip, port)
     
+    @staticmethod
+    def _is_paired_peer(info: ServiceInfo) -> bool:
+        """Whether an advertised peer may be the device we are paired with.
+
+        Every Yank agent on the LAN advertises the same service type, so with
+        more than one other machine running Yank the first or last one found
+        is not necessarily ours. Peers that advertise a device_id are matched
+        against the pairing; peers from versions that advertise none, and
+        every peer while we are unpaired, are still accepted.
+        """
+        advertised = (info.properties or {}).get(b'device_id')
+        if not advertised:
+            return True
+        paired = get_pairing_manager().get_paired_device()
+        if paired is None:
+            return True
+        return advertised.decode('utf-8', 'replace') == paired.device_id
+
     def _handle_service_lost(self, name: str):
         """Handle a lost peer"""
         with self._lock:
@@ -127,7 +154,7 @@ class PeerDiscovery:
             service_name,
             addresses=[socket.inet_aton(local_ip)],
             port=port,
-            properties={'version': '1.0'},
+            properties={'version': '1.0', 'device_id': get_device_id()},
         )
         
         try:
