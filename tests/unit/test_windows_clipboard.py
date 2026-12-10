@@ -467,6 +467,30 @@ class TestFileAndImageHashSplit:
         assert sent[0][0].suffix == ".png"
         assert sent[0][0].parent == monitor.temp_dir
 
+    @pytest.mark.parametrize("png_registered", [True, False])
+    def test_received_image_does_not_echo_back_when_windows_pads_the_buffer(
+        self, win_env, tmp_path, monkeypatch, png_registered
+    ):
+        """GetClipboardData sizes its result with GlobalSize, which can exceed
+        the number of bytes that were stored."""
+        sent = []
+        monitor = make_monitor(
+            win_env, tmp_path, on_files_copied=sent.append, sync_files=False, sync_images=True
+        )
+        if not png_registered:
+            monitor._cf_png = None
+        store = win_env.clipboard.SetClipboardData
+        monkeypatch.setattr(
+            win_env.clipboard, "SetClipboardData",
+            lambda fmt, data: store(fmt, data + b"\0" * 8),
+        )
+
+        monitor.set_clipboard_files([make_png(tmp_path / "received.png")])
+        win_env.sequence.bump()
+        monitor._check_clipboard()
+
+        assert sent == []
+
     def test_received_files_do_not_echo_back(self, win_env, tmp_path):
         sent = []
         monitor = make_monitor(win_env, tmp_path, on_files_copied=sent.append)
@@ -539,3 +563,96 @@ class TestGetClipboardFiles:
         win_env.clipboard.open_error = RuntimeError("clipboard busy")
 
         assert win_env.module.get_clipboard_files() == []
+
+
+# ── CF_DIB decoding ──────────────────────────────────────────────────────
+
+
+def _test_image(size=(37, 23)):
+    """Opaque image with distinct pixels, an odd width to exercise row padding."""
+    from PIL import Image
+
+    img = Image.new("RGB", size)
+    img.putdata([((x * 7) % 256, (y * 11) % 256, (x * y) % 256)
+                 for y in range(size[1]) for x in range(size[0])])
+    return img
+
+
+def _dib_32bpp(img, *, bitfields, top_down, pad_byte=0):
+    """Build a 32bpp CF_DIB the way Windows synthesizes one from a bitmap."""
+    import struct
+
+    width, height = img.size
+    rows = []
+    for y in range(height):
+        row = bytearray()
+        for x in range(width):
+            r, g, b = img.getpixel((x, y))
+            row += bytes([b, g, r, pad_byte])
+        rows.append(bytes(row))
+    if not top_down:
+        rows.reverse()
+    pixels = b"".join(rows)
+    header = struct.pack(
+        "<IiiHHIIiiII", 40, width, -height if top_down else height, 1, 32,
+        3 if bitfields else 0, len(pixels), 2835, 2835, 0, 0,
+    )
+    masks = struct.pack("<III", 0x00FF0000, 0x0000FF00, 0x000000FF) if bitfields else b""
+    return header + masks + pixels
+
+
+def _dib_from_pillow_bmp(img):
+    buf = io.BytesIO()
+    img.save(buf, "BMP")
+    return buf.getvalue()[14:]
+
+
+class TestDibToImage:
+    """Received screenshots arrived shifted by 3 pixels: a BI_BITFIELDS DIB has
+    12 bytes of channel masks after its header, which were decoded as pixels."""
+
+    @pytest.fixture(autouse=True)
+    def _pil(self):
+        pytest.importorskip("PIL")
+
+    def _decode(self, win_env, dib):
+        return win_env.module.WindowsClipboardMonitor._dib_to_image(dib)
+
+    def test_32bpp_bitfields_bottom_up(self, win_env):
+        img = _test_image()
+        out = self._decode(win_env, _dib_32bpp(img, bitfields=True, top_down=False))
+        assert out.convert("RGB").tobytes() == img.tobytes()
+
+    def test_32bpp_rgb_top_down(self, win_env):
+        img = _test_image()
+        out = self._decode(win_env, _dib_32bpp(img, bitfields=False, top_down=True))
+        assert out.convert("RGB").tobytes() == img.tobytes()
+
+    def test_32bpp_padding_byte_is_not_treated_as_alpha(self, win_env):
+        """Most apps leave the fourth byte at 0; read as alpha it makes the
+        whole screenshot transparent."""
+        img = _test_image()
+        out = self._decode(win_env, _dib_32bpp(img, bitfields=True, top_down=False, pad_byte=0))
+        assert "A" not in out.getbands()
+
+    def test_24bpp_with_row_padding(self, win_env):
+        img = _test_image()
+        out = self._decode(win_env, _dib_from_pillow_bmp(img))
+        assert out.convert("RGB").tobytes() == img.tobytes()
+
+    def test_8bpp_palette(self, win_env):
+        img = _test_image().convert("P")
+        out = self._decode(win_env, _dib_from_pillow_bmp(img))
+        assert out.convert("RGB").tobytes() == img.convert("RGB").tobytes()
+
+    def test_garbage_returns_none(self, win_env):
+        assert self._decode(win_env, b"\x28\x00\x00\x00not a bitmap") is None
+
+
+class TestImageHashCoversWholeImage:
+    def test_images_sharing_the_first_4kb_hash_differently(self, win_env):
+        """Issue #32: two screenshots of the same window share their header and
+        top rows, so a hash of the first 4 KB treated the second as unchanged."""
+        shared = b"\x00" * 8192
+        hash_image = win_env.module.WindowsClipboardMonitor._hash_image_data
+        assert hash_image(shared + b"first") != hash_image(shared + b"second")
