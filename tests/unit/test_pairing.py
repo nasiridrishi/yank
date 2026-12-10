@@ -155,6 +155,13 @@ def stored_pairings(isolated_pairing_store, monkeypatch):
     return calls
 
 
+@pytest.fixture(autouse=True)
+def local_ips(monkeypatch):
+    """Resolving the machine's own hostname can block for 30 seconds on macOS,
+    which would outlast the clients' timeouts."""
+    monkeypatch.setattr(PairingServer, "_get_local_ips", lambda self: ["192.0.2.10"])
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
