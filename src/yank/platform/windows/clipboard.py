@@ -14,6 +14,7 @@ import logging
 import threading
 import tempfile
 import hashlib
+import struct
 from typing import Optional, Callable, List, Tuple
 from pathlib import Path
 from datetime import datetime
@@ -46,6 +47,10 @@ logger = logging.getLogger(__name__)
 CF_HDROP = 15  # File list format
 CF_DIB = 8     # Device Independent Bitmap
 CF_DIBV5 = 17  # DIB v5 (with alpha)
+
+# BITMAPINFOHEADER biCompression values that put channel masks after the header
+BI_BITFIELDS = 3
+BI_ALPHABITFIELDS = 6
 
 
 def _get_clipboard_sequence_number() -> Optional[int]:
@@ -358,58 +363,40 @@ class WindowsClipboardMonitor:
         except Exception as e:
             logger.error(f"Failed to process clipboard image: {e}")
     
-    def _dib_to_image(self, dib_data: bytes) -> Optional[Image.Image]:
-        """Convert DIB (Device Independent Bitmap) data to PIL Image"""
+    @staticmethod
+    def _dib_to_image(dib_data: bytes) -> Optional["Image.Image"]:
+        """Convert CF_DIB data to a PIL image.
+
+        A DIB is a BMP file minus its 14-byte file header, so prepending one
+        lets Pillow's BMP decoder handle row order, BI_BITFIELDS masks, color
+        tables and row padding. The only thing the header must get right is
+        where the pixels start, which depends on what follows the info header.
+        Pillow also reads 32-bit BI_RGB pixels as BGRX: the fourth byte of a
+        plain CF_DIB is padding that most apps leave at 0, not real alpha.
+        """
         try:
-            # DIB header structure
-            # BITMAPINFOHEADER: 40 bytes
-            # biSize (4), biWidth (4), biHeight (4), biPlanes (2), biBitCount (2),
-            # biCompression (4), biSizeImage (4), biXPelsPerMeter (4), biYPelsPerMeter (4),
-            # biClrUsed (4), biClrImportant (4)
-            
-            import struct
-            
-            header_size = struct.unpack('<I', dib_data[0:4])[0]
-            width = struct.unpack('<i', dib_data[4:8])[0]
-            height = struct.unpack('<i', dib_data[8:12])[0]
-            bit_count = struct.unpack('<H', dib_data[14:16])[0]
-            
-            # Height can be negative (top-down DIB)
-            flip = height > 0
-            height = abs(height)
-            
-            # Calculate pixel data offset
-            if bit_count <= 8:
-                # Has color table
-                colors = 1 << bit_count
-                pixel_offset = header_size + colors * 4
-            else:
-                pixel_offset = header_size
-            
-            pixel_data = dib_data[pixel_offset:]
-            
-            # Create image based on bit depth
-            if bit_count == 32:
-                img = Image.frombytes('RGBA', (width, height), pixel_data, 'raw', 'BGRA')
-            elif bit_count == 24:
-                # Use PIL's raw decoder for fast BGR to RGB conversion
-                # Rows are padded to 4 bytes in DIB format
-                row_size = ((width * 3 + 3) // 4) * 4
-                # PIL can handle padded rows with the raw decoder's stride parameter
-                img = Image.frombytes('RGB', (width, height), pixel_data, 'raw', 'BGR', row_size, -1 if flip else 1)
-                flip = False  # Already handled by stride direction
-            else:
-                # For other bit depths, use a simpler approach
-                # Create BMP in memory and let PIL handle it
-                bmp_header = b'BM' + struct.pack('<I', 14 + len(dib_data)) + b'\x00\x00\x00\x00' + struct.pack('<I', 14 + header_size)
-                bmp_data = bmp_header + dib_data
-                img = Image.open(io.BytesIO(bmp_data))
-            
-            if flip and bit_count in (24, 32):
-                img = img.transpose(Image.FLIP_TOP_BOTTOM)
-            
+            header_size, = struct.unpack_from('<I', dib_data, 0)
+            bit_count, compression = struct.unpack_from('<HI', dib_data, 14)
+            colors_used, = struct.unpack_from('<I', dib_data, 32)
+
+            # A 40-byte BITMAPINFOHEADER is followed by its channel masks;
+            # V4/V5 headers carry the masks inside the header itself.
+            masks_size = 0
+            if header_size == 40 and compression == BI_BITFIELDS:
+                masks_size = 12
+            elif header_size == 40 and compression == BI_ALPHABITFIELDS:
+                masks_size = 16
+
+            if colors_used == 0 and bit_count <= 8:
+                colors_used = 1 << bit_count
+
+            pixel_offset = 14 + header_size + masks_size + colors_used * 4
+            file_header = b'BM' + struct.pack('<IHHI', 14 + len(dib_data), 0, 0, pixel_offset)
+
+            img = Image.open(io.BytesIO(file_header + dib_data))
+            img.load()
             return img
-            
+
         except Exception as e:
             logger.error(f"DIB conversion error: {e}")
             return None
@@ -450,8 +437,14 @@ class WindowsClipboardMonitor:
 
     @staticmethod
     def _hash_image_data(image_data: bytes) -> str:
-        """Create a hash of raw image data for change detection"""
-        return hashlib.md5(image_data[:4096]).hexdigest()
+        """Hash the whole image for change detection.
+
+        Only called after the clipboard sequence number changes, so hashing
+        every byte costs little. A prefix is not enough: the first 4 KB of a
+        DIB is the header plus the first rows, which two screenshots of the
+        same window share (issue #32).
+        """
+        return hashlib.md5(image_data).hexdigest()
 
     def set_clipboard_text(self, text: str):
         """
@@ -589,6 +582,12 @@ class WindowsClipboardMonitor:
                 # Set PNG (better quality)
                 if self._cf_png:
                     win32clipboard.SetClipboardData(self._cf_png, png_data)
+
+                # Windows may round the stored block up, so what a poll reads
+                # back can be longer than what was written here.
+                stored = win32clipboard.GetClipboardData(self._cf_png or CF_DIB)
+                with self._lock:
+                    self._last_image_hash = self._hash_image_data(stored)
 
                 # Also set as file for file-based paste
                 import struct
