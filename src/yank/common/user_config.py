@@ -9,7 +9,7 @@ import shutil
 import logging
 from pathlib import Path
 from typing import Any, Optional
-from dataclasses import dataclass, asdict, field
+from dataclasses import dataclass, asdict, field, fields
 
 from yank.config import get_data_dir
 
@@ -230,7 +230,10 @@ class ConfigManager:
 
     def set(self, key: str, value: Any) -> bool:
         """Set a configuration value"""
-        if not hasattr(self._config, key):
+        # Only dataclass fields are settings. hasattr() would also accept the
+        # read-only byte-size properties (max_file_size), and setattr then
+        # raises instead of reporting an unknown key.
+        if key not in {f.name for f in fields(SyncConfig)}:
             logger.error(f"Unknown config key: {key}")
             return False
 
