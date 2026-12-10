@@ -122,6 +122,20 @@ class PeerDiscovery:
             return True
         return advertised.decode('utf-8', 'replace') == paired.device_id
 
+    @staticmethod
+    def _instance_label() -> str:
+        """This machine's mDNS instance name, at most 63 bytes as DNS requires.
+
+        A cut-off name ends in the device id, so two machines whose long
+        hostnames start the same still advertise different names.
+        """
+        label = f"clipboard-sync-{socket.gethostname()}"
+        if len(label.encode('utf-8')) <= 63:
+            return label
+        suffix = f"-{get_device_id()}"
+        kept = label.encode('utf-8')[:63 - len(suffix)]
+        return kept.decode('utf-8', 'ignore') + suffix
+
     def _handle_service_lost(self, name: str):
         """Handle a lost peer"""
         with self._lock:
@@ -146,8 +160,7 @@ class PeerDiscovery:
         
         # Register our service
         local_ip = self._get_local_ip()
-        hostname = socket.gethostname()
-        service_name = f"clipboard-sync-{hostname}.{config.SERVICE_NAME}"
+        service_name = f"{self._instance_label()}.{config.SERVICE_NAME}"
         
         self.service_info = ServiceInfo(
             config.SERVICE_NAME,
