@@ -133,7 +133,9 @@ netsh advfirewall firewall add rule name="Yank" dir=in action=allow protocol=tcp
 sudo ufw allow 9876:9877/tcp
 ```
 
-**macOS:** Usually no action needed.
+**macOS:** Click **Allow** when macOS asks to let "Python" (Homebrew install) or "yank" find devices on
+local networks. Until then this Mac can receive but not send. If you missed the prompt, turn it on in
+System Settings > Privacy & Security > Local Network, then run `yank stop` and `yank start`.
 
 ---
 
