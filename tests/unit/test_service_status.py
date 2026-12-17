@@ -732,7 +732,7 @@ class TestCmdStatusSelfHealing:
 class TestStartAfterPairing:
     """An agent that is already running still holds the previous pairing."""
 
-    def _run(self, status):
+    def _run(self, status, leftover_pid=None):
         from yank.main import _auto_install_and_start_service
 
         calls = MagicMock()
@@ -741,6 +741,7 @@ class TestStartAfterPairing:
         calls.svc.start.return_value = (True, "Started")
         calls.svc.install_and_start.return_value = (True, "Started")
         with patch("yank.main.get_service_manager", return_value=calls.svc), \
+             patch("yank.main.get_existing_instance_pid", return_value=leftover_pid), \
              patch("yank.main.get_pairing_manager", return_value=calls.pairing):
             _auto_install_and_start_service()
         return [c[0] for c in calls.mock_calls if c[0] != "svc.get_status"]
@@ -750,6 +751,15 @@ class TestStartAfterPairing:
         assert self._run(ServiceStatus.RUNNING) == [
             "svc.stop", "pairing.update_last_seen", "svc.start"
         ]
+
+    @pytest.mark.parametrize("status", [ServiceStatus.RUNNING, ServiceStatus.NOT_INSTALLED])
+    def test_agent_that_survives_is_reported_as_an_error(self, status, capsys):
+        """E.g. the stop failed, or it runs in a terminal with --foreground."""
+        with pytest.raises(SystemExit) as exit_info:
+            self._run(status, leftover_pid=42)
+
+        assert exit_info.value.code == 1
+        assert "previously paired device" in capsys.readouterr().out
 
     def test_stopped_agent_is_installed_and_started(self):
         assert self._run(ServiceStatus.NOT_INSTALLED) == ["svc.install_and_start"]

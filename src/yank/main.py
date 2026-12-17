@@ -692,14 +692,25 @@ def _run_foreground(args):
 def _auto_install_and_start_service():
     """Install and start the background service after pairing."""
     mgr = get_service_manager()
-    if mgr.get_status().status == ServiceStatus.RUNNING:
-        # The running agent has the previous pairing in memory. Left alone it
-        # keeps sending the clipboard to the old device, and writes the old
-        # pairing back to disk whenever that device connects.
-        ok, msg = mgr.stop()
-        if ok:
-            get_pairing_manager().update_last_seen()
-            ok, msg = mgr.start()
+    was_running = mgr.get_status().status == ServiceStatus.RUNNING
+    if was_running:
+        mgr.stop()
+
+    # A running agent has the previous pairing in memory. It would keep sending
+    # the clipboard to the old device, and write the old pairing back to disk
+    # whenever that device connects.
+    old_pid = get_existing_instance_pid()
+    if old_pid:
+        print("[ERROR] The previous yank agent could not be stopped"
+              + (f" (PID {old_pid})." if old_pid > 0 else "."))
+        print("  It may still be syncing with the previously paired device.")
+        print("  End that process, then pair again.")
+        sys.exit(1)
+
+    if was_running:
+        # Undo a write-back that happened before the agent stopped.
+        get_pairing_manager().update_last_seen()
+        ok, msg = mgr.start()
     else:
         ok, msg = mgr.install_and_start()
     if ok:
