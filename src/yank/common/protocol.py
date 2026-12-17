@@ -31,9 +31,11 @@ MAX_BUFFER_SIZE = 20 * 1024 * 1024  # 20MB max buffer to prevent memory exhausti
 
 
 class MessageType:
-    """Message types for the protocol"""
-    PING = 0x01
-    PONG = 0x02
+    """
+    Message types for the protocol
+
+    0x01 is reserved: MessageFlags.ENCRYPTED occupies the same byte on the wire.
+    """
     FILE_TRANSFER = 0x10      # Legacy: full file transfer (keep for small files)
     FILE_ACK = 0x11
     TEXT_TRANSFER = 0x12      # Text clipboard transfer
@@ -193,22 +195,6 @@ class MessageBuilder:
         new_content = bytes([MessageFlags.ENCRYPTED]) + encrypted
         return struct.pack('>I', len(new_content)) + new_content
 
-    @staticmethod
-    def build_ping(key: bytes = None) -> bytes:
-        """Build a ping message"""
-        message = struct.pack('>IB', 1, MessageType.PING)
-        if key:
-            return MessageBuilder._encrypt_message(message, key)
-        return message
-
-    @staticmethod
-    def build_pong(key: bytes = None) -> bytes:
-        """Build a pong message"""
-        message = struct.pack('>IB', 1, MessageType.PONG)
-        if key:
-            return MessageBuilder._encrypt_message(message, key)
-        return message
-    
     @staticmethod
     def build_file_transfer(metadata: TransferMetadata, file_data: bytes, key: bytes = None) -> bytes:
         """
