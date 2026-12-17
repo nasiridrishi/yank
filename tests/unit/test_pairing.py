@@ -138,6 +138,7 @@ class TestParseMessages:
 @pytest.fixture
 def isolated_pairing_store(tmp_path, monkeypatch):
     monkeypatch.setattr(pairing, "get_config_dir", lambda: tmp_path)
+    monkeypatch.setattr(pairing, "_pairing_manager", None)
     return tmp_path
 
 

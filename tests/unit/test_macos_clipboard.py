@@ -312,6 +312,18 @@ class TestGenuineCopiesStillFire:
         [saved] = make_monitor.files_copied[0]
         assert saved.read_bytes() == IMAGE_A
 
+    def test_copy_is_noticed_when_a_poll_lands_between_clear_and_write(
+        self, make_monitor, pasteboard
+    ):
+        monitor = make_monitor()
+
+        pasteboard.clearContents()
+        monitor._check_clipboard()
+        pasteboard._items[NSPasteboardTypeString] = "copied"
+        monitor._check_clipboard()
+
+        assert make_monitor.text_copied == ["copied"]
+
     def test_new_image_fires_even_right_after_an_injection(
         self, make_monitor, pasteboard, tmp_path
     ):

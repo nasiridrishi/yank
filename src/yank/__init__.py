@@ -19,7 +19,7 @@ Cross-platform clipboard synchronization for Windows, macOS, and Linux
 # ``yank`` differs from the distribution name ``yank-clipboard-sync``, which
 # makes such lookups easy to get silently wrong).
 # ---------------------------------------------------------------------------
-__version__ = "1.0.3"
+__version__ = "1.1.0"
 
 __author__ = "Nasir Idrishi"
 __license__ = "MIT"

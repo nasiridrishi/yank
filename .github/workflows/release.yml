@@ -35,6 +35,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Check that the tag matches the source version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: grep -qxF "__version__ = \"${GITHUB_REF_NAME#v}\"" src/yank/__init__.py
+
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:

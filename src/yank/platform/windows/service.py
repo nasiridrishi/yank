@@ -218,9 +218,8 @@ class WindowsServiceManager(ServiceManager):
             # that: this handle's encoding (what *we* would write) and the
             # child's own sys.stdout encoding, which Python derives from the
             # environment because the stream is a file, not a console — hence
-            # PYTHONIOENCODING below. A PyInstaller-frozen child may run with an
-            # isolated config that ignores PYTHON* vars; there the runtime hook
-            # (hooks/hook-yank-console.py) is the remaining line of defence.
+            # PYTHONIOENCODING below. A PyInstaller-frozen child ignores PYTHON*
+            # vars; hooks/hook-yank-console.py switches its streams instead.
             env = detached_child_env()
             env.setdefault("PYTHONIOENCODING", "utf-8:replace")
 
