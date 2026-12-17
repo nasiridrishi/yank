@@ -559,7 +559,7 @@ class PairingServer:
 
         _send_frame(sock, PAIR_CONFIRM, server_mac)
 
-        manager = PairingManager()
+        manager = get_pairing_manager()
         manager.set_pairing(hello.device_id, hello.device_name, shared_key)
 
         return True, f"Successfully paired with {hello.device_name}"
@@ -688,7 +688,7 @@ class PairingClient:
         if msg_type != PAIR_CONFIRM or not hmac.compare_digest(body, server_mac):
             return False, "Pairing failed: the other device could not prove it knows the PIN"
 
-        manager = PairingManager()
+        manager = get_pairing_manager()
         manager.set_pairing(their_device_id, their_device_name, shared_key)
 
         return True, f"Successfully paired with {their_device_name}"

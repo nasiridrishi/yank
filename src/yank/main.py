@@ -708,7 +708,8 @@ def _auto_install_and_start_service():
         sys.exit(1)
 
     if was_running:
-        # Undo a write-back that happened before the agent stopped.
+        # Save the new pairing again from memory, in case the old agent
+        # overwrote the file before it stopped.
         get_pairing_manager().update_last_seen()
         ok, msg = mgr.start()
     else:

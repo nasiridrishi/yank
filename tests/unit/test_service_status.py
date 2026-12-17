@@ -765,6 +765,28 @@ class TestStartAfterPairing:
         assert self._run(ServiceStatus.NOT_INSTALLED) == ["svc.install_and_start"]
 
 
+    def test_new_pairing_survives_the_old_agent_overwriting_the_file(self, tmp_path, monkeypatch):
+        from yank.common import pairing
+        from yank.main import _auto_install_and_start_service
+
+        pairing_file = tmp_path / "pairing.json"
+        monkeypatch.setattr(pairing, "get_pairing_file", lambda: pairing_file)
+        monkeypatch.setattr(pairing, "_pairing_manager", None)
+        pairing.PairingManager().set_pairing("old-id", "old", b"o" * 32)
+        old_agent = pairing.PairingManager()
+        # What PairingServer and PairingClient do on success.
+        pairing.get_pairing_manager().set_pairing("new-id", "new", b"n" * 32)
+
+        svc = MagicMock()
+        svc.get_status.return_value = ServiceInfo(status=ServiceStatus.RUNNING, pid=42)
+        svc.stop.side_effect = old_agent.update_last_seen
+        svc.start.return_value = (True, "Started")
+        with patch("yank.main.get_service_manager", return_value=svc), \
+             patch("yank.main.get_existing_instance_pid", return_value=None):
+            _auto_install_and_start_service()
+
+        assert pairing.PairingManager().get_paired_device().device_name == "new"
+
 class TestUnpairConfirmation:
     def _unpair(self, yes, monkeypatch):
         from yank.main import cmd_unpair
