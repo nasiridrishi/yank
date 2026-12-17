@@ -306,10 +306,7 @@ class SyncAgent:
     
     def _handle_message(self, client_socket: socket.socket, msg_type: int, payload: bytes, key: bytes = None):
         """Handle a received message"""
-        if msg_type == MessageType.PING:
-            client_socket.sendall(MessageBuilder.build_pong(key))
-
-        elif msg_type == MessageType.FILE_TRANSFER:
+        if msg_type == MessageType.FILE_TRANSFER:
             # Exactly one ACK frame per inbound message. The ACK reports whether the
             # bytes arrived and unpacked - a failure to inject them into the local
             # clipboard afterwards is our problem, not the sender's, and must never
@@ -696,38 +693,6 @@ class SyncAgent:
             logger.error(f"Auth error: {e}")
             return False
     
-    def ping_peer(self) -> bool:
-        """Ping the peer to check connectivity"""
-        with self._lock:
-            peer_ip = self._peer_ip
-            peer_port = self._peer_port
-
-        if not peer_ip:
-            return False
-
-        sock = None
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(5.0)
-            sock.connect((peer_ip, peer_port))
-            sock.sendall(MessageBuilder.build_ping())
-
-            data = sock.recv(config.BUFFER_SIZE)
-
-            parser = MessageParser()
-            parser.feed(data)
-            result = parser.parse_one()
-
-            if result and result[0] == MessageType.PONG:
-                return True
-
-        except Exception as e:
-            logger.debug(f"Ping failed: {e}")
-        finally:
-            self._safe_close_socket(sock)
-
-        return False
-
     # ========== Lazy Transfer Methods ==========
 
     def announce_files(self, file_paths: List[Path], expiry_seconds: int = 300) -> Optional[str]:
@@ -814,7 +779,7 @@ class SyncAgent:
         Request and download files from a pending transfer.
 
         Features:
-        - Cancellation support (check cancel_transfer())
+        - Cancellation support (via TransferManager.cancel_transfer())
         - Retry logic for failed chunks
         - Resume support for interrupted transfers
         - Timeout handling
@@ -1058,207 +1023,6 @@ class SyncAgent:
                 except:
                     pass
 
-            return None
-
-        finally:
-            self._safe_close_socket(sock)
-
-    def cancel_transfer(self, transfer_id: str, reason: str = "User cancelled") -> bool:
-        """
-        Cancel an ongoing transfer.
-
-        Args:
-            transfer_id: The transfer to cancel
-            reason: Reason for cancellation
-
-        Returns:
-            True if transfer was found and cancel signal sent
-        """
-        # Signal cancellation through transfer manager
-        cancelled = self._transfer_manager.cancel_transfer(transfer_id, reason)
-
-        if cancelled:
-            # Also update registry
-            self._registry.cancel_transfer(transfer_id, reason)
-
-            # Try to notify peer
-            encryption_key = self._pairing_manager.get_encryption_key()
-            try:
-                with self._lock:
-                    peer_ip = self._peer_ip
-                    peer_port = self._peer_port
-
-                if peer_ip:
-                    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                    sock.settimeout(5.0)
-                    try:
-                        sock.connect((peer_ip, peer_port))
-
-                        if self.require_pairing and encryption_key:
-                            self._authenticate_with_server(sock, encryption_key)
-
-                        cancel_msg = MessageBuilder.build_transfer_cancel(transfer_id, reason, encryption_key)
-                        sock.sendall(cancel_msg)
-                    finally:
-                        self._safe_close_socket(sock)
-            except Exception as e:
-                logger.debug(f"Could not notify peer of cancellation: {e}")
-
-        return cancelled
-
-    def get_resumable_transfers(self) -> list:
-        """Get list of transfers that can be resumed"""
-        return self._transfer_manager.get_resumable_transfers()
-
-    def download_single_file(self, transfer_id: str, file_index: int) -> Optional[bytes]:
-        """
-        Download a single file and return its content as bytes.
-
-        This is used by the virtual clipboard to download files on-demand.
-
-        Args:
-            transfer_id: The transfer ID
-            file_index: Index of the file to download
-
-        Returns:
-            File bytes or None on failure
-        """
-        # Get transfer info
-        transfer_info = self._registry.get_transfer(transfer_id)
-        if not transfer_info:
-            logger.error(f"Transfer not found: {transfer_id}")
-            return None
-
-        if transfer_info.is_expired:
-            logger.error(f"Transfer expired: {transfer_id}")
-            return None
-
-        # Find the file info
-        file_info = None
-        for f in transfer_info.metadata.files:
-            if f.file_index == file_index:
-                file_info = f
-                break
-
-        if not file_info:
-            logger.error(f"File index {file_index} not found in transfer {transfer_id}")
-            return None
-
-        encryption_key = self._pairing_manager.get_encryption_key()
-
-        with self._lock:
-            peer_ip = self._peer_ip
-            peer_port = self._peer_port
-
-        if not peer_ip:
-            if config.USE_AUTO_DISCOVERY:
-                discovery = get_discovery()
-                peer = discovery.get_first_peer()
-                if peer:
-                    peer_ip, peer_port = peer
-
-        if not peer_ip:
-            logger.error("No peer available")
-            return None
-
-        sock = None
-        file_data = bytearray()
-
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(60.0)
-            sock.connect((peer_ip, peer_port))
-
-            # Authenticate
-            if self.require_pairing and encryption_key:
-                if not self._authenticate_with_server(sock, encryption_key):
-                    logger.error("Authentication failed")
-                    return None
-
-            parser = MessageParser(key=encryption_key)
-
-            # Request the file
-            logger.info(f"Downloading: {file_info.name} ({format_bytes(file_info.size)})")
-
-            request_msg = MessageBuilder.build_file_request(
-                transfer_id,
-                file_index,
-                0,
-                encryption_key
-            )
-            sock.sendall(request_msg)
-
-            # Receive chunks
-            bytes_received = 0
-            while bytes_received < file_info.size:
-                data = sock.recv(config.BUFFER_SIZE)
-                if not data:
-                    raise RuntimeError("Connection closed")
-
-                parser.feed(data)
-
-                while True:
-                    result = parser.parse_one()
-                    if result is None:
-                        break
-
-                    msg_type, payload = result
-
-                    if msg_type == MessageType.FILE_CHUNK:
-                        chunk_info, chunk_data = MessageParser.parse_file_chunk(payload)
-
-                        # Verify chunk checksum
-                        actual_checksum = hashlib.md5(chunk_data).hexdigest()
-                        if actual_checksum != chunk_info.checksum:
-                            raise RuntimeError("Chunk checksum mismatch")
-
-                        # Append data at correct offset
-                        if chunk_info.offset == len(file_data):
-                            file_data.extend(chunk_data)
-                        else:
-                            # Handle out-of-order (shouldn't happen)
-                            if chunk_info.offset > len(file_data):
-                                file_data.extend(b'\x00' * (chunk_info.offset - len(file_data)))
-                            file_data[chunk_info.offset:chunk_info.offset + len(chunk_data)] = chunk_data
-
-                        bytes_received += len(chunk_data)
-
-                        # Progress callback
-                        if self.on_transfer_progress:
-                            self.on_transfer_progress(
-                                transfer_id,
-                                bytes_received,
-                                file_info.size,
-                                file_info.name
-                            )
-
-                        # Send ACK
-                        ack_msg = MessageBuilder.build_file_chunk_ack(
-                            transfer_id,
-                            file_index,
-                            chunk_info.chunk_index,
-                            encryption_key
-                        )
-                        sock.sendall(ack_msg)
-
-                        if chunk_info.is_last:
-                            break
-
-                    elif msg_type == MessageType.TRANSFER_ERROR:
-                        error = MessageParser.parse_transfer_error(payload)
-                        raise RuntimeError(f"Peer error: {error['error']}")
-
-            # Verify final checksum
-            final_checksum = hashlib.md5(file_data).hexdigest()
-            if final_checksum != file_info.checksum:
-                logger.error("File checksum mismatch")
-                return None
-
-            logger.info(f"Downloaded: {file_info.name}")
-            return bytes(file_data)
-
-        except Exception as e:
-            logger.error(f"Download error: {e}")
             return None
 
         finally:

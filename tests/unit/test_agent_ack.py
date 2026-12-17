@@ -354,9 +354,7 @@ class TestPeerParserStaysInSync:
     feeding the handler's output plus a following message into one parser.
     """
 
-    # A follow-on frame the peer should read cleanly. TEXT_TRANSFER is used rather
-    # than PING because MessageType.PING (0x01) collides with
-    # MessageFlags.ENCRYPTED (0x01) in the wire format.
+    # A follow-on frame the peer should read cleanly.
     NEXT_FRAME = MessageBuilder.build_text_transfer("next message")
 
     def test_peer_reads_next_message_correctly_after_failing_text_callback(self, sock):
@@ -416,14 +414,6 @@ class TestPeerParserStaysInSync:
 # --------------------------------------------------------------------------
 
 class TestOtherBranchesSingleFrame:
-
-    def test_ping_sends_exactly_one_pong(self, agent, sock):
-        agent._handle_message(sock, MessageType.PING, b"")
-
-        assert sock.sendall.call_count == 1
-        messages, leftover = parse_all(sent_bytes(sock))
-        assert [m[0] for m in messages] == [MessageType.PONG]
-        assert leftover == b""
 
     def test_malformed_file_request_gets_an_error_reply(self, agent, sock):
         """Silence would leave the requester waiting out its 60 s socket timeout."""

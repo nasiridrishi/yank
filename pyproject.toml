@@ -60,7 +60,7 @@ dev = [
     "pytest-cov>=4.0",
     "black>=23.0",
     "mypy>=1.0",
-    "ruff>=0.1.0",
+    "ruff>=0.16,<0.17",
     "pyinstaller>=6.0",
 ]
 
@@ -102,6 +102,8 @@ include = '\.pyi?$'
 [tool.ruff]
 line-length = 100
 target-version = "py38"
+
+[tool.ruff.lint]
 select = [
     "E",  # pycodestyle errors
     "W",  # pycodestyle warnings

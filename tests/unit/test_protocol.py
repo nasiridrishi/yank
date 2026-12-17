@@ -66,16 +66,6 @@ class TestMessageBuilder:
         # First byte after length should be encryption flag
         assert msg[4] == MessageFlags.ENCRYPTED
 
-    def test_build_ping(self):
-        msg = MessageBuilder.build_ping()
-        assert msg is not None
-        assert msg[4] == MessageType.PING
-
-    def test_build_pong(self):
-        msg = MessageBuilder.build_pong()
-        assert msg is not None
-        assert msg[4] == MessageType.PONG
-
 
 class TestMessageParser:
     """Tests for MessageParser"""
@@ -183,7 +173,11 @@ class TestProtocolConstants:
 
     def test_message_type_values(self):
         # Verify message types are integers
-        assert isinstance(MessageType.PING, int)
-        assert isinstance(MessageType.PONG, int)
         assert isinstance(MessageType.TEXT_TRANSFER, int)
         assert isinstance(MessageType.FILE_TRANSFER, int)
+
+    def test_no_message_type_collides_with_the_encrypted_flag(self):
+        """Type and flag share one wire byte, so a match reads plaintext as ciphertext."""
+        types = {name: value for name, value in vars(MessageType).items() if name.isupper()}
+        assert types
+        assert MessageFlags.ENCRYPTED not in types.values()
