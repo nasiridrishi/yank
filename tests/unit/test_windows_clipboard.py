@@ -13,6 +13,7 @@ never touching a real one.
 import importlib
 import io
 import sys
+import threading
 import time
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
@@ -656,3 +657,68 @@ class TestImageHashCoversWholeImage:
         shared = b"\x00" * 8192
         hash_image = win_env.module.WindowsClipboardMonitor._hash_image_data
         assert hash_image(shared + b"first") != hash_image(shared + b"second")
+
+
+class TestClipboardIsNotHeldWhileSending:
+    """Sending to a sleeping peer blocks for ~20 s; holding the clipboard
+    meanwhile freezes copy and paste in every application."""
+
+    @pytest.mark.parametrize("kind", ["text", "files", "image"])
+    def test_closed_before_the_callback_runs(self, win_env, tmp_path, kind):
+        held = []
+        monitor = make_monitor(
+            win_env,
+            tmp_path,
+            on_text_copied=lambda t: held.append(win_env.clipboard.is_open),
+            on_files_copied=lambda f: held.append(win_env.clipboard.is_open),
+        )
+        win_env.clipboard.contents = {
+            "text": {win_env.module.win32con.CF_UNICODETEXT: "hi"},
+            "files": {win_env.module.CF_HDROP: (str(make_png(tmp_path / "a.png")),)},
+            "image": {win_env.module.CF_DIB: _dib_from_pillow_bmp(_test_image())},
+        }[kind]
+        win_env.sequence.bump()
+
+        monitor._check_clipboard()
+
+        assert held == [False]
+
+    def test_received_item_waits_for_another_app(self, win_env, tmp_path):
+        monitor = make_monitor(win_env, tmp_path)
+        real_open, failures = win_env.clipboard.OpenClipboard, [1, 1, 1]
+
+        def busy_then_free(hwnd=None):
+            if failures:
+                failures.pop()
+                raise RuntimeError("Access is denied")
+            real_open(hwnd)
+
+        win_env.module.win32clipboard.OpenClipboard = busy_then_free
+        monitor.set_clipboard_text("from peer")
+
+        assert win_env.clipboard.contents[win_env.module.win32con.CF_UNICODETEXT] == "from peer"
+
+    def test_opens_with_a_window(self, win_env):
+        """Without one, yank can close the clipboard on another program mid-copy."""
+        hwnds = []
+        win_env.module.win32clipboard.OpenClipboard = hwnds.append
+        with win_env.module._open_clipboard():
+            pass
+        assert hwnds == [win_env.module.win32gui.GetDesktopWindow()]
+
+    def test_only_one_thread_has_it_open(self, win_env):
+        """Windows does not keep two windowless threads apart by itself."""
+        module, order = win_env.module, []
+
+        def other():
+            with module._open_clipboard():
+                order.append("other")
+
+        with module._open_clipboard():
+            t = threading.Thread(target=other)
+            t.start()
+            t.join(0.1)
+            order.append("first")
+        t.join(2)
+
+        assert order == ["first", "other"]

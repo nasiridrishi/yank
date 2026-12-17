@@ -200,10 +200,15 @@ class SingletonLock:
                 kernel32 = ctypes.windll.kernel32
                 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
                 handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-                if handle:
-                    kernel32.CloseHandle(handle)
-                    return True
-                return False
+                if not handle:
+                    return False
+                # An exited process can still be opened while anyone holds a
+                # handle to it, as the onefile bootloader does for a moment.
+                STILL_ACTIVE = 259
+                exit_code = ctypes.c_ulong()
+                kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+                kernel32.CloseHandle(handle)
+                return exit_code.value == STILL_ACTIVE
             else:
                 # Unix - send signal 0 to check if process exists
                 os.kill(pid, 0)

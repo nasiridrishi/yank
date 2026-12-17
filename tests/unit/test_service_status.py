@@ -727,3 +727,51 @@ class TestCmdStatusSelfHealing:
             cmd_status(args)
 
         mock_svc.install.assert_not_called()
+
+
+class TestStartAfterPairing:
+    """An agent that is already running still holds the previous pairing."""
+
+    def _run(self, status):
+        from yank.main import _auto_install_and_start_service
+
+        calls = MagicMock()
+        calls.svc.get_status.return_value = ServiceInfo(status=status, pid=42)
+        calls.svc.stop.return_value = (True, "Stopped")
+        calls.svc.start.return_value = (True, "Started")
+        calls.svc.install_and_start.return_value = (True, "Started")
+        with patch("yank.main.get_service_manager", return_value=calls.svc), \
+             patch("yank.main.get_pairing_manager", return_value=calls.pairing):
+            _auto_install_and_start_service()
+        return [c[0] for c in calls.mock_calls if c[0] != "svc.get_status"]
+
+    def test_running_agent_is_restarted_with_the_new_pairing(self):
+        # The old agent may have rewritten pairing.json up to the moment it stopped.
+        assert self._run(ServiceStatus.RUNNING) == [
+            "svc.stop", "pairing.update_last_seen", "svc.start"
+        ]
+
+    def test_stopped_agent_is_installed_and_started(self):
+        assert self._run(ServiceStatus.NOT_INSTALLED) == ["svc.install_and_start"]
+
+
+class TestUnpairConfirmation:
+    def _unpair(self, yes, monkeypatch):
+        from yank.main import cmd_unpair
+
+        pairing, svc = MagicMock(), MagicMock()
+        svc.stop_and_uninstall.return_value = (True, "ok")
+        monkeypatch.setattr("yank.main.get_pairing_manager", lambda: pairing)
+        monkeypatch.setattr("yank.main.get_service_manager", lambda: svc)
+        monkeypatch.setattr("builtins.input", lambda *_: pytest.fail("must not prompt"))
+        cmd_unpair(MagicMock(yes=yes))
+        return pairing.clear_pairing.called
+
+    def test_yes_skips_the_prompt(self, monkeypatch):
+        assert self._unpair(True, monkeypatch)
+
+    def test_windows_exe_asks_for_the_flag_instead_of_prompting(self, monkeypatch, capsys):
+        monkeypatch.setattr("yank.main.PLATFORM", "Windows")
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        assert not self._unpair(False, monkeypatch)
+        assert "yank unpair --yes" in capsys.readouterr().out

@@ -1,12 +1,12 @@
 # Yank - LAN Clipboard Sync
 
-Cross-platform clipboard synchronization between Windows, macOS, and Linux over LAN.
+Clipboard synchronization between Windows and macOS over your LAN, in any combination.
 
 Copy files or text on one machine, instantly paste on the other.
 
 **Features:**
 - Secure PIN pairing with AES-256-GCM encryption
-- Lazy file transfer (instant copy, download on paste)
+- Files over 10 MB are streamed in chunks
 - Text, files, and images
 - No cloud. No internet. LAN only.
 
@@ -22,7 +22,7 @@ brew install nasiridrishi/tap/yank
 winget install nasiridrishi.Yank
 ```
 
-**Linux (apt - Ubuntu/Debian):**
+**Linux (apt - Ubuntu/Debian):** builds are published, but the sync agent does not currently start on Linux.
 ```bash
 curl -fsSL https://nasiridrishi.github.io/yank/gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/yank.gpg
 echo "deb [signed-by=/usr/share/keyrings/yank.gpg] https://nasiridrishi.github.io/yank yank main" | sudo tee /etc/apt/sources.list.d/yank.list
@@ -45,7 +45,8 @@ Shows a 6-digit PIN and your IP.
 ```bash
 yank join 192.168.1.x 123456
 ```
-Replace with actual IP and PIN.
+Replace with actual IP and PIN. Update yank on both devices first:
+1.0.x and 1.1 cannot pair with each other, though existing pairings keep working after an upgrade.
 
 That's it. The service starts automatically and survives reboots. Copy on one machine, paste on the other.
 
@@ -59,11 +60,10 @@ That's it. The service starts automatically and survives reboots. Copy on one ma
 | Copy text | Ctrl+C | Cmd+C | Ctrl+C |
 | Paste | Ctrl+V | Cmd+V | Ctrl+V |
 
-### Large Files (Lazy Transfer)
+### Large Files
 
-Files over 10MB use lazy transfer:
-1. **Copy** - Only metadata sent (instant, even for 100GB)
-2. **Paste** - File downloads on-demand
+Files over 10 MB are announced first, then streamed in the background. The other
+machine's clipboard is set when the download finishes, so wait a moment before pasting.
 
 ---
 
@@ -73,7 +73,7 @@ Files over 10MB use lazy transfer:
 # Pairing (one-time)
 yank pair                   # Show PIN for pairing (auto-starts service)
 yank join <IP> <PIN>        # Pair with another device (auto-starts service)
-yank unpair                 # Remove pairing and uninstall service
+yank unpair --yes           # Remove pairing and uninstall service
 
 # Service management
 yank status                 # Show service and pairing status
@@ -92,7 +92,10 @@ yank --help                 # Show all options
 
 ## Configuration
 
-Settings are in `~/.yank/config.json` (created on first run):
+`yank config` shows the current settings and where the file is:
+
+- macOS: `~/Library/Application Support/Yank/config.json`
+- Windows: `%LOCALAPPDATA%\Yank\config.json`
 
 ```json
 {
@@ -106,7 +109,7 @@ Settings are in `~/.yank/config.json` (created on first run):
 
 ### Ignore Patterns
 
-Create `.syncignore` in your home directory:
+Edit `.syncignore` in the same folder (created on first run):
 ```
 *.log
 *.tmp
@@ -118,16 +121,16 @@ node_modules/
 
 ## Firewall
 
-Allow port **9876** TCP:
+Allow TCP ports **9876** (sync) and **9877** (pairing):
 
 **Windows (Admin PowerShell):**
 ```powershell
-netsh advfirewall firewall add rule name="Yank" dir=in action=allow protocol=tcp localport=9876
+netsh advfirewall firewall add rule name="Yank" dir=in action=allow protocol=tcp localport=9876,9877
 ```
 
 **Linux:**
 ```bash
-sudo ufw allow 9876/tcp
+sudo ufw allow 9876:9877/tcp
 ```
 
 **macOS:** Usually no action needed.
@@ -136,7 +139,7 @@ sudo ufw allow 9876/tcp
 
 ## Security
 
-- **PIN Pairing**: 6-digit PIN prevents unauthorized connections
+- **PIN Pairing**: SPAKE2 key exchange; the PIN and the key never cross the network
 - **AES-256-GCM**: All data encrypted
 - **LAN Only**: Never touches the internet
 

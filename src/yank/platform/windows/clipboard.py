@@ -15,6 +15,7 @@ import threading
 import tempfile
 import hashlib
 import struct
+from contextlib import contextmanager
 from typing import Optional, Callable, List, Tuple
 from pathlib import Path
 from datetime import datetime
@@ -79,6 +80,39 @@ def _get_clipboard_sequence_number() -> Optional[int]:
         return None
 
 
+# How long a received item waits for an app that is holding the clipboard.
+WRITE_WAIT = 2.0
+
+# Keeps the monitor thread from closing the clipboard while a received item is
+# being written: Windows only tells openers apart by window, and both use one.
+_clipboard_mutex = threading.Lock()
+
+
+@contextmanager
+def _open_clipboard(wait: float = 0.0):
+    """Hold the clipboard open, retrying for `wait` seconds while another app has it.
+
+    Every other application is locked out of copy and paste for the duration, so
+    only move data in or out here: no network, no image conversion.
+    """
+    with _clipboard_mutex:
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                # Without a window, Windows lets this succeed while another
+                # windowless program has it open, and closing then cuts it off.
+                win32clipboard.OpenClipboard(win32gui.GetDesktopWindow())
+                break
+            except Exception:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+        try:
+            yield
+        finally:
+            win32clipboard.CloseClipboard()
+
+
 def _register_png_format() -> Optional[int]:
     """
     Register the "PNG" clipboard format.
@@ -87,25 +121,11 @@ def _register_png_format() -> Optional[int]:
         The registered format id, or None if it could not be registered.
     """
     try:
-        win32clipboard.OpenClipboard()
-    except Exception as e:
-        logger.debug(f"Could not open clipboard to register PNG format: {e}")
-        return None
-
-    try:
-        fmt = win32clipboard.RegisterClipboardFormat("PNG")
+        with _open_clipboard():
+            return win32clipboard.RegisterClipboardFormat("PNG") or None
     except Exception as e:
         logger.debug(f"Could not register PNG clipboard format: {e}")
-        fmt = None
-    finally:
-        # Must always run: leaking the global clipboard lock here would break
-        # copy/paste in every application on the machine until we exit.
-        try:
-            win32clipboard.CloseClipboard()
-        except Exception as e:
-            logger.debug(f"Could not close clipboard after PNG registration: {e}")
-
-    return fmt or None
+        return None
 
 
 class WindowsClipboardMonitor:
@@ -225,41 +245,44 @@ class WindowsClipboardMonitor:
                 if sequence == self._last_change_count:
                     return
 
+        deliver = None
         try:
-            win32clipboard.OpenClipboard()
-
-            try:
+            with _open_clipboard():
                 # Consume the change only now that the open succeeded. Doing it
                 # before would drop the copy for good whenever the source app is
                 # still holding the clipboard - the exact contention this method
-                # is trying to be a good citizen about. Doing it after dispatch
+                # is trying to be a good citizen about. Doing it after reading
                 # would instead let a handler that raises every time re-open the
-                # clipboard on every poll, which is the lock hogging we just fixed.
+                # clipboard on every poll.
                 if sequence is not None:
                     with self._lock:
                         self._last_change_count = sequence
 
                 # Priority: Files first, then images, then text
                 if self.sync_files and win32clipboard.IsClipboardFormatAvailable(CF_HDROP):
-                    self._handle_files()
+                    deliver = self._handle_files()
                 elif self.sync_images and HAS_PIL and (
                         win32clipboard.IsClipboardFormatAvailable(CF_DIB) or
                         win32clipboard.IsClipboardFormatAvailable(CF_DIBV5) or
                         (self._cf_png and
                          win32clipboard.IsClipboardFormatAvailable(self._cf_png))):
-                    self._handle_image()
+                    deliver = self._handle_image()
                 elif self.sync_text and win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
-                    self._handle_text()
-
-            finally:
-                win32clipboard.CloseClipboard()
+                    deliver = self._handle_text()
 
         except Exception as e:
             # Clipboard might be locked by another app
             logger.debug(f"Could not access clipboard: {e}")
-    
-    def _handle_files(self):
-        """Handle file clipboard data"""
+
+        # Sending blocks until the peer answers, or for ~20 s if it is asleep.
+        if deliver:
+            deliver()
+
+    # The _handle_* methods run with the clipboard open. They only read it, and
+    # return the slow part for _check_clipboard() to run once it is closed.
+
+    def _handle_files(self) -> Optional[Callable[[], None]]:
+        """Read file clipboard data"""
         data = win32clipboard.GetClipboardData(CF_HDROP)
         
         if not data:
@@ -290,10 +313,10 @@ class WindowsClipboardMonitor:
             logger.info(f"Detected {len(valid_files)} file(s) copied to clipboard")
             
             if self.on_files_copied:
-                self.on_files_copied(valid_files)
+                return lambda: self.on_files_copied(valid_files)
     
-    def _handle_image(self):
-        """Handle image clipboard data (screenshots, copied images)"""
+    def _handle_image(self) -> Optional[Callable[[], None]]:
+        """Read image clipboard data (screenshots, copied images)"""
         if not HAS_PIL:
             return
         
@@ -327,7 +350,10 @@ class WindowsClipboardMonitor:
                 return
             self._last_image_hash = data_hash
         
-        # Convert to image file
+        return lambda: self._send_image(image_data, image_format)
+
+    def _send_image(self, image_data: bytes, image_format: str):
+        """Save copied image data as a PNG file and hand it over for sending"""
         try:
             if image_format == 'png':
                 img = Image.open(io.BytesIO(image_data))
@@ -401,8 +427,8 @@ class WindowsClipboardMonitor:
             logger.error(f"DIB conversion error: {e}")
             return None
     
-    def _handle_text(self):
-        """Handle text clipboard data"""
+    def _handle_text(self) -> Optional[Callable[[], None]]:
+        """Read text clipboard data"""
         try:
             text = win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
         except Exception:
@@ -428,7 +454,7 @@ class WindowsClipboardMonitor:
         logger.info(f"Detected text in clipboard ({len(text)} chars)")
 
         if self.on_text_copied:
-            self.on_text_copied(text)
+            return lambda: self.on_text_copied(text)
 
     def _hash_file_list(self, file_paths: List[Path]) -> str:
         """Create a hash of file list for change detection"""
@@ -466,13 +492,10 @@ class WindowsClipboardMonitor:
             self._last_text_hash = text_hash
 
         try:
-            win32clipboard.OpenClipboard()
-            try:
+            with _open_clipboard(WRITE_WAIT):
                 win32clipboard.EmptyClipboard()
                 win32clipboard.SetClipboardText(text, win32con.CF_UNICODETEXT)
                 logger.info(f"Set text in clipboard ({len(text)} chars)")
-            finally:
-                win32clipboard.CloseClipboard()
         except Exception as e:
             logger.error(f"Failed to set clipboard text: {e}")
 
@@ -522,13 +545,10 @@ class WindowsClipboardMonitor:
             data = dropfiles + file_list.encode('utf-16-le')
             
             # Set clipboard
-            win32clipboard.OpenClipboard()
-            try:
+            with _open_clipboard(WRITE_WAIT):
                 win32clipboard.EmptyClipboard()
                 win32clipboard.SetClipboardData(CF_HDROP, data)
                 logger.info(f"Set {len(file_paths)} file(s) in clipboard")
-            finally:
-                win32clipboard.CloseClipboard()
                 
         except Exception as e:
             logger.error(f"Failed to set clipboard files: {e}")
@@ -572,8 +592,7 @@ class WindowsClipboardMonitor:
                 )
 
             # Set clipboard with multiple formats
-            win32clipboard.OpenClipboard()
-            try:
+            with _open_clipboard(WRITE_WAIT):
                 win32clipboard.EmptyClipboard()
 
                 # Set DIB (most compatible)
@@ -598,8 +617,6 @@ class WindowsClipboardMonitor:
                 win32clipboard.SetClipboardData(CF_HDROP, hdrop_data)
                 
                 logger.info(f"Set image in clipboard: {image_path.name}")
-            finally:
-                win32clipboard.CloseClipboard()
                 
         except Exception as e:
             logger.error(f"Failed to set clipboard image: {e}")
@@ -615,12 +632,9 @@ class WindowsClipboardMonitor:
             dropfiles = struct.pack('IiiII', dropfiles_size, 0, 0, 0, 1)
             data = dropfiles + file_list.encode('utf-16-le')
             
-            win32clipboard.OpenClipboard()
-            try:
+            with _open_clipboard(WRITE_WAIT):
                 win32clipboard.EmptyClipboard()
                 win32clipboard.SetClipboardData(CF_HDROP, data)
-            finally:
-                win32clipboard.CloseClipboard()
         except Exception as e:
             logger.error(f"Failed to set clipboard files: {e}")
     
@@ -641,8 +655,7 @@ def get_clipboard_files() -> List[Path]:
         return []
     
     try:
-        win32clipboard.OpenClipboard()
-        try:
+        with _open_clipboard():
             if not win32clipboard.IsClipboardFormatAvailable(CF_HDROP):
                 return []
             
@@ -654,8 +667,6 @@ def get_clipboard_files() -> List[Path]:
             # callers unpack this as a list, so falling off the end here (and
             # returning None) would give them a TypeError.
             return []
-        finally:
-            win32clipboard.CloseClipboard()
     except Exception as e:
         logger.debug(f"Could not get clipboard files: {e}")
     

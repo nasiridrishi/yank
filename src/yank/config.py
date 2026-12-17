@@ -73,15 +73,19 @@ def cleanup_old_temp_files():
         cleaned_size = 0
 
         for item in TEMP_DIR.iterdir():
-            # Only clean recv_* directories
-            if item.is_dir() and item.name.startswith('recv_'):
+            # Received transfers are recv_* directories; the clipboard monitors
+            # spool copied images as clipboard_image_* files.
+            if item.name.startswith(('recv_', 'clipboard_image_')):
                 try:
-                    # Check age based on directory modification time
                     age = now - item.stat().st_mtime
                     if age > max_age_seconds:
                         # Calculate size before deletion
-                        size = sum(f.stat().st_size for f in item.rglob('*') if f.is_file())
-                        shutil.rmtree(item)
+                        if item.is_dir():
+                            size = sum(f.stat().st_size for f in item.rglob('*') if f.is_file())
+                            shutil.rmtree(item)
+                        else:
+                            size = item.stat().st_size
+                            item.unlink()
                         cleaned_count += 1
                         cleaned_size += size
                 except Exception as e:

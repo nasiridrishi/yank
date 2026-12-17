@@ -308,9 +308,9 @@ class ClipboardSync:
         success = self.agent.send_text(text)
 
         if success:
-            preview = text[:50] + "..." if len(text) > 50 else text
-            preview = preview.replace('\n', ' ').replace('\r', '')
-            print(f">> Sent text to {other_platform} ({len(text)} chars): {preview}")
+            # Never print the text itself: stdout is the service log, and
+            # clipboards carry passwords.
+            print(f">> Sent text to {other_platform} ({len(text)} chars)")
         else:
             print(f"X Failed to send text. Check if {other_platform} is running.")
 
@@ -325,10 +325,7 @@ class ClipboardSync:
         other_platform = "Mac" if PLATFORM == "Windows" else "Windows"
         paste_shortcut = "Ctrl+V" if PLATFORM == "Windows" else "Cmd+V"
 
-        preview = text[:50] + "..." if len(text) > 50 else text
-        preview = preview.replace('\n', ' ').replace('\r', '')
-
-        print(f">> Received text from {other_platform} ({len(text)} chars): {preview}")
+        print(f">> Received text from {other_platform} ({len(text)} chars)")
         print(f"   Ready to paste ({paste_shortcut})")
 
     def _on_files_announced(self, transfer_id: str, metadata: TransferMetadata):
@@ -477,7 +474,15 @@ def cmd_unpair(args):
     print(f"\nCurrently paired with: {paired.device_name}")
     print(f"Paired at: {paired.paired_at}")
 
-    confirm = input("\nAre you sure you want to unpair? (y/N): ")
+    if args.yes:
+        confirm = 'y'
+    elif PLATFORM == 'Windows' and getattr(sys, 'frozen', False):
+        # Shells do not wait for a GUI-subsystem exe, so the shell would read
+        # the answer as its next command.
+        print("\nTo confirm, run: yank unpair --yes")
+        return
+    else:
+        confirm = input("\nAre you sure you want to unpair? (y/N): ")
     if confirm.lower() == 'y':
         svc_mgr = get_service_manager()
         ok, msg = svc_mgr.stop_and_uninstall()
@@ -687,7 +692,16 @@ def _run_foreground(args):
 def _auto_install_and_start_service():
     """Install and start the background service after pairing."""
     mgr = get_service_manager()
-    ok, msg = mgr.install_and_start()
+    if mgr.get_status().status == ServiceStatus.RUNNING:
+        # The running agent has the previous pairing in memory. Left alone it
+        # keeps sending the clipboard to the old device, and writes the old
+        # pairing back to disk whenever that device connects.
+        ok, msg = mgr.stop()
+        if ok:
+            get_pairing_manager().update_last_seen()
+            ok, msg = mgr.start()
+    else:
+        ok, msg = mgr.install_and_start()
     if ok:
         print("[OK] Service started (auto-starts on login)")
     else:
@@ -796,7 +810,8 @@ Examples:
     subparsers.add_parser('stop', help='Stop running instance')
 
     # Unpair command
-    subparsers.add_parser('unpair', help='Remove current pairing')
+    unpair_parser = subparsers.add_parser('unpair', help='Remove current pairing')
+    unpair_parser.add_argument('-y', '--yes', action='store_true', help='Do not ask for confirmation')
 
     # Status command
     subparsers.add_parser('status', help='Show pairing status')

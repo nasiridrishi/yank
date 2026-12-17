@@ -413,3 +413,20 @@ class TestCp1252StreamRoundTrip:
             handler.close()
 
         assert log_path.read_text(encoding="cp1252") == ""
+
+
+def test_clipboard_text_is_never_printed(capsys):
+    """stdout is the service log on disk, and clipboards carry passwords."""
+    from unittest.mock import MagicMock
+
+    from yank.main import ClipboardSync
+
+    app = ClipboardSync()
+    app.agent = MagicMock()
+    app.clipboard_monitor = MagicMock()
+    app._on_text_copied("hunter2-secret")
+    app._on_text_received("hunter2-secret")
+
+    out = capsys.readouterr().out
+    assert "14 chars" in out
+    assert "hunter2" not in out

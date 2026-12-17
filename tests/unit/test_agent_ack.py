@@ -425,6 +425,14 @@ class TestOtherBranchesSingleFrame:
         assert [m[0] for m in messages] == [MessageType.PONG]
         assert leftover == b""
 
+    def test_malformed_file_request_gets_an_error_reply(self, agent, sock):
+        """Silence would leave the requester waiting out its 60 s socket timeout."""
+        agent._handle_message(sock, MessageType.FILE_REQUEST, b"not json")
+
+        messages, leftover = parse_all(sent_bytes(sock))
+        assert [m[0] for m in messages] == [MessageType.TRANSFER_ERROR]
+        assert leftover == b""
+
     def test_file_announce_sends_nothing(self, sock):
         announced = []
         a = make_agent(on_files_announced=lambda tid, md: announced.append(tid))

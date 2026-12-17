@@ -1286,6 +1286,7 @@ class SyncAgent:
 
     def _handle_file_request(self, client_socket: socket.socket, payload: bytes, key: bytes = None):
         """Handle FILE_REQUEST - peer wants to download a file"""
+        transfer_id = ''
         try:
             request = MessageParser.parse_file_request(payload)
             transfer_id = request['transfer_id']
@@ -1334,7 +1335,7 @@ class SyncAgent:
             logger.error(f"Error handling file request: {e}")
             try:
                 error_msg = MessageBuilder.build_transfer_error(
-                    request.get('transfer_id', ''),
+                    transfer_id,
                     str(e),
                     key
                 )
